@@ -160,6 +160,20 @@
   .filter-opt:hover { background: var(--bg4); }
   .filter-opt.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   .filter-hint { font-size: 11px; color: var(--text3); margin-top: 8px; }
+  .tag-pill { background: rgba(255,255,255,.05); font-family: var(--font); line-height: inherit; cursor: pointer; transition: color .12s, border-color .12s; }
+  .tag-pill:hover { color: var(--text); border-color: var(--text3); }
+  .tag-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tag-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .tag-chips:empty { display: none; }
+  .tag-chip { background: var(--accent); border: none; color: #fff; border-radius: 999px; padding: 5px 10px; font-size: 12px; font-family: var(--font); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  .tag-input { width: 100%; box-sizing: border-box; background: var(--bg3); border: 1px solid var(--border2); border-radius: var(--r); padding: 9px 10px; font-size: 13px; color: var(--text); font-family: var(--font); outline: none; }
+  .tag-input:focus { border-color: var(--accent2); }
+  .tag-suggest { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .tag-sugg { background: var(--bg3); border: 1px solid var(--border2); border-radius: 999px; padding: 5px 10px; font-size: 12px; color: var(--text2); font-family: var(--font); cursor: pointer; }
+  .tag-sugg span { color: var(--text3); margin-left: 3px; }
+  .tag-sugg:hover { background: var(--bg4); color: var(--text); }
+  .filter-apply:disabled { opacity: .5; cursor: default; }
+  .filter-inner { max-height: 85vh; overflow-y: auto; }
   .filter-actions { display: flex; gap: 8px; margin-top: 22px; }
   .filter-apply { flex: 1; background: var(--accent); border: none; border-radius: var(--r); padding: 11px; font-size: 14px; font-weight: 600; color: #fff; cursor: pointer; font-family: var(--font); }
   .filter-reset { background: transparent; border: 1px solid var(--border2); border-radius: var(--r); padding: 11px 16px; font-size: 14px; color: var(--text2); cursor: pointer; font-family: var(--font); }
@@ -175,6 +189,12 @@
   .cache-btn-desc { font-size: 11px; color: var(--text3); margin-top: 2px; }
   .cache-btn-label { display: flex; flex-direction: column; }
   .cache-status { font-size: 11px; color: var(--green); margin-top: 8px; display: none; }
+  .sync-info { font-size: 12px; color: var(--text2); line-height: 1.55; margin-bottom: 8px; }
+  .sync-info .sync-warn { color: var(--amber, #e0a040); }
+  .sync-info a { color: var(--accent); cursor: pointer; }
+  .sync-progress { display: none; height: 4px; background: var(--bg3); border-radius: 2px; overflow: hidden; margin-bottom: 8px; }
+  .sync-bar { height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+  .cache-btn:disabled { opacity: .6; cursor: default; }
 
   /* ── Add trailer modal ── */
   .trailer-modal { position: fixed; bottom: 2rem; left: 50%; transform: translateX(-50%); background: var(--bg2); border: 1px solid var(--border2); border-radius: var(--rl); padding: 1rem 1.25rem; width: 100%; max-width: 480px; z-index: 500; box-shadow: 0 8px 32px rgba(0,0,0,.5); opacity: 0; pointer-events: none; transition: opacity .2s; }
@@ -350,10 +370,15 @@
       <button class="filter-opt" data-val="long" onclick="pickFilter('length','long')">30h+</button>
       <button class="filter-opt" data-val="unknown" onclick="pickFilter('length','unknown')">Unknown</button>
     </div>
+    <h5>Tags</h5>
+    <div class="tag-chips" id="filter-tag-chips"></div>
+    <input class="tag-input" id="filter-tag-input" type="text" placeholder="Search tags — e.g. Boomer Shooter" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore oninput="renderTagUI()" onkeydown="if(event.key==='Enter'){event.preventDefault();addFirstTagSuggestion();}" />
+    <div class="tag-suggest" id="filter-tag-suggest"></div>
+    <div class="filter-hint" id="tag-status"></div>
     <div class="filter-hint" id="filter-hint"></div>
     <div class="filter-actions">
       <button class="filter-reset" onclick="resetFilter()">Reset</button>
-      <button class="filter-apply" onclick="applyFilter()">Apply</button>
+      <button class="filter-apply" id="filter-apply-btn" onclick="applyFilter()">Apply</button>
     </div>
   </div>
 </div>
@@ -406,12 +431,13 @@
   </div>
 
   <div class="settings-section" style="padding-top:.75rem;border-top:1px solid var(--border)">
-    <h5>Playtime data</h5>
-    <button class="cache-btn" id="hltb-scan-btn" onclick="scanHltb()">
-      <div class="cache-btn-label"><span>Scan library for playtimes</span><span class="cache-btn-desc">Fetches HowLongToBeat data for all games (one-time)</span></div>
-      <i class="ti ti-clock-play" style="font-size:15px;color:var(--text3);flex-shrink:0"></i>
+    <h5>Library sync</h5>
+    <div class="sync-info" id="sync-info">Checking…</div>
+    <div class="sync-progress" id="sync-progress"><div class="sync-bar" id="sync-bar"></div></div>
+    <button class="cache-btn" id="sync-btn" onclick="syncNow()">
+      <div class="cache-btn-label"><span id="sync-btn-label">Sync now</span><span class="cache-btn-desc">New games, tags &amp; playtimes. Also runs weekly on its own.</span></div>
+      <i class="ti ti-refresh" style="font-size:15px;color:var(--text3);flex-shrink:0"></i>
     </button>
-    <div class="cache-status" id="hltb-scan-status" style="display:none"></div>
   </div>
 
   <div class="settings-section" style="margin-bottom:0;padding-top:.75rem;border-top:1px solid var(--border)">
@@ -551,6 +577,8 @@ async function startApp() {
     unplayed = allGames.filter(g => !g.playtime_forever);
     await loadSnoozed();
     loadHltbData();
+    loadTagData();
+    refreshSyncStatus();
 
     document.getElementById('stat-total').textContent    = allGames.length.toLocaleString();
     document.getElementById('stat-unplayed').textContent = unplayed.length.toLocaleString();
@@ -577,26 +605,163 @@ function shuffleArray(arr) {
 
 const recentlyShown = new Set();
 
-function pickCandidates() {
+// ── Filtering (shared by rolls and the Filter modal's live count) ─────────
+function filterPool(status, length, tags) {
   let pool;
-  if (poolMode === 'unplayed')      pool = allGames.filter(g => !g.playtime_forever);
-  else if (poolMode === 'under2h')  pool = allGames.filter(g => (g.playtime_forever || 0) < 120);
-  else                              pool = [...allGames];
-  // Exclude snoozed games
+  if (status === 'unplayed')     pool = allGames.filter(g => !g.playtime_forever);
+  else if (status === 'under2h') pool = allGames.filter(g => (g.playtime_forever || 0) < 120);
+  else                           pool = [...allGames];
   pool = pool.filter(g => !snoozedAppids.has(String(g.appid)));
-  // Filter by time-to-beat if set
-  if (lengthFilter !== 'any') {
+  if (length !== 'any') {
     pool = pool.filter(g => {
       const h = hltbData[g.appid];
-      if (lengthFilter === 'unknown') return h == null;
+      if (length === 'unknown') return h == null;
       if (h == null) return false;  // no data = excluded for length ranges
-      if (lengthFilter === 'short')  return h < 10;
-      if (lengthFilter === 'medium') return h >= 10 && h <= 30;
-      if (lengthFilter === 'long')   return h > 30;
+      if (length === 'short')  return h < 10;
+      if (length === 'medium') return h >= 10 && h <= 30;
+      if (length === 'long')   return h > 30;
       return true;
     });
   }
-  // History size = 25% of pool, minimum 20
+  if (tags && tags.length) {
+    pool = pool.filter(g => {
+      const t = tagData.games[g.appid];
+      return Array.isArray(t) && tags.every(id => t.includes(id));
+    });
+  }
+  return pool;
+}
+
+// ── Steam user tags (Boomer Shooter, Roguelike, Cozy…) ───────────────────
+let selectedTags = [];      // applied tag ids
+let pendingTags = [];       // tag ids picked in the open Filter modal
+let tagData = { names: {}, games: {} };
+let tagLoadState = '';
+let tagLoading = false;
+let lastTagSuggestions = [];
+
+// ── Game tags shown on the current game ─────────────────────────────────
+let heroTagAppid = null;
+let heroGenreFallback = [];
+const heroTagFetchTried = new Set();
+
+function renderGameTags(appid, genres) {
+  heroTagAppid = appid;
+  heroGenreFallback = genres || [];
+  const el = document.getElementById('hero-genres');
+  if (!el) return;
+  const ids = (tagData.games || {})[appid];
+  const names = tagData.names || {};
+  const shown = Array.isArray(ids) ? ids.filter(id => names[id]).slice(0, 6) : [];
+  if (shown.length) {
+    el.innerHTML = shown.map(id =>
+      `<button class="genre-pill tag-pill${selectedTags.includes(id) ? ' active' : ''}" onclick="filterByTag(${id})" title="Roll more ${esc(names[id])} games">${esc(names[id])}</button>`
+    ).join('');
+    return;
+  }
+  el.innerHTML = heroGenreFallback.slice(0, 6).map(g =>
+    `<span class="genre-pill">${esc(g.name)}</span>`).join('');
+  // A game outside the library (search, Find similar) won't have tags yet: fetch them once
+  if (!Array.isArray(ids) && !tagLoading && !heroTagFetchTried.has(appid)) {
+    heroTagFetchTried.add(appid);
+    fetch(`${apiBase()}/api/tags/scan?appids=${appid}`)
+      .then(() => fetch(`${apiBase()}/api/tags/all`))
+      .then(r => r.json())
+      .then(d => { tagData = d; if (heroTagAppid === appid) renderGameTags(appid, heroGenreFallback); })
+      .catch(() => {});
+  }
+}
+
+// Tap a tag on a game: roll more games with that tag (loosening other filters if nothing matches)
+function filterByTag(id) {
+  selectedTags = [id];
+  if (!filterPool(poolMode, lengthFilter, selectedTags).length) lengthFilter = 'any';
+  if (!filterPool(poolMode, lengthFilter, selectedTags).length) poolMode = 'all';
+  updateFilterDot();
+  reroll();
+}
+
+function apiBase() { return (typeof proxyBase === 'function') ? proxyBase() : proxy; }
+
+// Loads cached tags, then quietly fetches any library games that don't have them yet
+// (50 per request, so a whole library takes a handful of calls).
+async function loadTagData() {
+  if (tagLoading) return;
+  tagLoading = true;
+  try {
+    let r = await fetch(`${apiBase()}/api/tags/all`);
+    tagData = await r.json();
+    const missing = allGames.map(g => g.appid).filter(id => !(String(id) in tagData.games));
+    if (missing.length) {
+      for (let i = 0; i < missing.length; i += 50) {
+        tagLoadState = `Downloading Steam tags… ${Math.min(i + 50, missing.length)}/${missing.length}`;
+        renderTagUI();
+        try { await fetch(`${apiBase()}/api/tags/scan?appids=${missing.slice(i, i + 50).join(',')}`); } catch(e) {}
+      }
+      r = await fetch(`${apiBase()}/api/tags/all`);
+      tagData = await r.json();
+    }
+  } catch(e) {}
+  tagLoadState = '';
+  tagLoading = false;
+  renderTagUI();
+  if (heroTagAppid != null) renderGameTags(heroTagAppid, heroGenreFallback);
+}
+
+function addPendingTag(id) {
+  if (!pendingTags.includes(id)) pendingTags.push(id);
+  const input = document.getElementById('filter-tag-input');
+  if (input) input.value = '';
+  renderTagUI();
+}
+
+function removePendingTag(id) {
+  pendingTags = pendingTags.filter(t => t !== id);
+  renderTagUI();
+}
+
+function addFirstTagSuggestion() {
+  if (lastTagSuggestions.length) addPendingTag(lastTagSuggestions[0]);
+}
+
+function renderTagUI() {
+  const chips = document.getElementById('filter-tag-chips');
+  if (!chips) return;
+  const names = tagData.names || {};
+  chips.innerHTML = pendingTags.map(id =>
+    `<button class="tag-chip" onclick="removePendingTag(${id})">${esc(names[id] || String(id))} <i class="ti ti-x" style="font-size:11px"></i></button>`
+  ).join('');
+
+  // Suggestions: tags present in the games that still match, with counts
+  const base = filterPool(pendingStatus, pendingLength, pendingTags);
+  const counts = {};
+  base.forEach(g => (tagData.games[g.appid] || []).forEach(id => { counts[id] = (counts[id] || 0) + 1; }));
+  const q = (document.getElementById('filter-tag-input').value || '').trim().toLowerCase();
+  let list = Object.keys(counts).map(Number).filter(id => names[id] && !pendingTags.includes(id));
+  if (q) list = list.filter(id => names[id].toLowerCase().includes(q));
+  list.sort((a, b) => {
+    if (q) {
+      const pa = names[a].toLowerCase().startsWith(q), pb = names[b].toLowerCase().startsWith(q);
+      if (pa !== pb) return pb - pa;
+    }
+    return counts[b] - counts[a];
+  });
+  lastTagSuggestions = list.slice(0, q ? 12 : 10);
+  document.getElementById('filter-tag-suggest').innerHTML = lastTagSuggestions.length
+    ? lastTagSuggestions.map(id =>
+        `<button class="tag-sugg" onclick="addPendingTag(${id})">${esc(names[id])}<span>${counts[id]}</span></button>`).join('')
+    : (q ? '<div class="filter-hint" style="margin:0">No matching tags in these games</div>' : '');
+
+  document.getElementById('tag-status').textContent = tagLoadState;
+
+  const n = base.length;
+  const btn = document.getElementById('filter-apply-btn');
+  btn.textContent = n ? `Apply · ${n} game${n === 1 ? '' : 's'}` : 'No games match';
+  btn.disabled = n === 0;
+}
+
+function pickCandidates() {
+  const pool = filterPool(poolMode, lengthFilter, selectedTags);
   const maxHistory = Math.max(20, Math.floor(pool.length * 0.33));
   // Exclude recently shown, unless pool is too small
   const fresh = pool.filter(g => !recentlyShown.has(g.appid));
@@ -618,6 +783,9 @@ let pendingLength = 'any';
 function openFilter() {
   pendingStatus = poolMode;
   pendingLength = lengthFilter;
+  pendingTags = [...selectedTags];
+  const tagInput = document.getElementById('filter-tag-input');
+  if (tagInput) tagInput.value = '';
   syncFilterUI();
   const scanned = Object.keys(hltbData).length;
   document.getElementById('filter-hint').textContent = scanned === 0
@@ -641,11 +809,14 @@ function syncFilterUI() {
     b.classList.toggle('active', b.dataset.val === pendingStatus));
   document.querySelectorAll('#filter-length .filter-opt').forEach(b =>
     b.classList.toggle('active', b.dataset.val === pendingLength));
+  renderTagUI();
 }
 
 async function applyFilter() {
   poolMode = pendingStatus;
   lengthFilter = pendingLength;
+  selectedTags = [...pendingTags];
+  if (heroTagAppid != null) renderGameTags(heroTagAppid, heroGenreFallback);
   if (lengthFilter !== 'any' && Object.keys(hltbData).length === 0) {
     await loadHltbData();
   }
@@ -657,11 +828,12 @@ async function applyFilter() {
 function resetFilter() {
   pendingStatus = 'unplayed';
   pendingLength = 'any';
+  pendingTags = [];
   syncFilterUI();
 }
 
 function updateFilterDot() {
-  const active = poolMode !== 'unplayed' || lengthFilter !== 'any';
+  const active = poolMode !== 'unplayed' || lengthFilter !== 'any' || selectedTags.length > 0;
   document.getElementById('filter-dot').style.display = active ? 'block' : 'none';
 }
 
@@ -672,44 +844,73 @@ async function loadHltbData() {
   } catch(e) { hltbData = {}; }
 }
 
-let scanCancel = false;
-async function scanHltb() {
-  const btn = document.getElementById('hltb-scan-btn');
-  const status = document.getElementById('hltb-scan-status');
-  // Toggle cancel if already running
-  if (btn.dataset.running === '1') { scanCancel = true; return; }
+// ── Library sync (runs on the server; this just shows and triggers it) ──
+let syncPollTimer = null;
+let syncWasRunning = false;
 
-  const games = allGames || [];
-  if (!games.length) return;
+function relTime(ts) {
+  const diff = ts - Date.now() / 1000, a = Math.abs(diff);
+  let v;
+  if (a < 60) return diff > 0 ? 'in under a minute' : 'just now';
+  if (a < 3600) v = `${Math.round(a / 60)} min`;
+  else if (a < 129600) v = `${Math.round(a / 3600)} hour${Math.round(a / 3600) === 1 ? '' : 's'}`;
+  else v = `${Math.round(a / 86400)} days`;
+  return diff > 0 ? `in ${v}` : `${v} ago`;
+}
 
-  btn.dataset.running = '1';
-  scanCancel = false;
-  status.style.display = 'block';
-  let done = 0, cached = 0, skipped = 0, nodata = 0;
+async function refreshSyncStatus() {
+  let st;
+  try { st = await (await fetch(`${apiBase()}/api/sync/status`)).json(); } catch(e) { return; }
+  const info = document.getElementById('sync-info');
+  if (!info) return;
+  const prog = document.getElementById('sync-progress'), bar = document.getElementById('sync-bar');
+  const btn = document.getElementById('sync-btn'), label = document.getElementById('sync-btn-label');
+  clearTimeout(syncPollTimer);
 
-  for (const g of games) {
-    if (scanCancel) break;
-    try {
-      const r = await fetch(`${proxyBase()}/api/hltb/scan?appid=${g.appid}`);
-      const d = await r.json();
-      if (d.status === 'cached') cached++;
-      else if (d.status === 'skipped') skipped++;
-      else if (d.status === 'nodata') nodata++;
-      else if (d.status === 'disabled') { status.innerHTML = 'HLTB not configured'; btn.dataset.running=''; return; }
-    } catch(e) {}
-    done++;
-    status.innerHTML = `Scanning… ${done}/${games.length} · ${cached} found, ${skipped} cached, ${nodata} no data`;
-    // Throttle only for actual network calls (skips are instant on backend but still awaited)
-    await new Promise(res => setTimeout(res, 150));
+  if (st.running) {
+    syncWasRunning = true;
+    info.textContent = st.total ? `${st.phase}… ${st.done}/${st.total}` : `${st.phase || 'Starting'}…`;
+    prog.style.display = 'block';
+    bar.style.width = (st.total ? Math.max(3, Math.round(st.done / st.total * 100)) : 3) + '%';
+    label.textContent = 'Syncing…';
+    btn.disabled = true;
+    syncPollTimer = setTimeout(refreshSyncStatus, 1500);
+    return;
   }
 
-  status.innerHTML = scanCancel
-    ? `Stopped · ${cached} new, ${skipped} already had data`
-    : `✓ Done · ${cached} new, ${skipped} already cached, ${nodata} no data`;
-  btn.dataset.running = '';
-  scanCancel = false;
-  // Refresh the in-memory filter data
-  await loadHltbData();
+  prog.style.display = 'none';
+  label.textContent = 'Sync now';
+  btn.disabled = false;
+  const r = st.last_result || {};
+  const lines = [];
+  if (st.last_sync) {
+    const bits = [];
+    if (r.library_count && !r.error) bits.push(`${r.library_count} games`);
+    if (r.new_games > 0) bits.push(`${r.new_games} new`);
+    if (r.playtimes_found > 0) bits.push(`+${r.playtimes_found} playtimes`);
+    lines.push(esc(`Last synced ${relTime(st.last_sync)}${bits.length ? ' · ' + bits.join(' · ') : ''}`));
+  } else {
+    lines.push('Not synced yet');
+  }
+  if (r.error) lines.push(`<span class="sync-warn">Last attempt failed: ${esc(r.error)}</span>`);
+  else if (r.note) lines.push(`<span class="sync-warn">${esc(r.note)}</span>`);
+  if (!st.interval_days) lines.push('Automatic sync is off');
+  else if (st.next_sync && st.next_sync > Date.now() / 1000) lines.push(esc(`Next automatic sync ${relTime(st.next_sync)}`));
+  else lines.push('Next automatic sync within the hour');
+
+  if (syncWasRunning) {
+    syncWasRunning = false;
+    loadHltbData();
+    loadTagData();
+    if (r.new_games > 0) lines.push('<a onclick="location.reload()">Reload to see your new games</a>');
+  }
+  info.innerHTML = lines.join('<br>');
+}
+
+async function syncNow() {
+  try { await fetch(`${apiBase()}/api/sync/run`, { method: 'POST' }); } catch(e) {}
+  syncWasRunning = true;
+  setTimeout(refreshSyncStatus, 300);
 }
 
 // In-memory prefetch cache: name/appid -> response data
@@ -807,10 +1008,8 @@ function renderHero(d, game) {
   buildHeroImages(d, game);
   document.getElementById('hero-title').textContent = cleanGameName(d.name || game.name);
 
-  // Genres
-  const genres = (d.genres || []).slice(0, 4).map(g =>
-    `<span class="genre-pill">${esc(g.name)}</span>`).join('');
-  document.getElementById('hero-genres').innerHTML = genres;
+  // Steam tags (falls back to genres until this game's tags are downloaded)
+  renderGameTags(game.appid, d.genres || []);
 
   // Meta row
   const score = d.metacritic;
@@ -1434,7 +1633,9 @@ async function applyOverride() {
 }
 
 function openSettings() {
-  document.getElementById('settings-modal').classList.toggle('open');
+  const m = document.getElementById('settings-modal');
+  m.classList.toggle('open');
+  if (m.classList.contains('open')) refreshSyncStatus();
 }
 
 function closeSettings() {

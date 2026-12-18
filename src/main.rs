@@ -48,6 +48,20 @@ impl Cache {
                 appid       TEXT PRIMARY KEY,
                 checked_at  INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key         TEXT PRIMARY KEY,
+                value       TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS game_tags (
+                appid       TEXT PRIMARY KEY,
+                tagids      TEXT NOT NULL,
+                cached_at   INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tag_names (
+                tagid       INTEGER PRIMARY KEY,
+                name        TEXT NOT NULL,
+                cached_at   INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS similar_cache (
                 appid       TEXT PRIMARY KEY,
                 data        TEXT NOT NULL,
@@ -491,6 +505,7 @@ fn port() -> u16 {
 #[derive(Deserialize)] struct PlaytimeQuery { appid: String, name: String }
 #[derive(Deserialize)] struct SnoozeQuery    { appid: String, name: Option<String>, days: Option<i64> }
 #[derive(Deserialize)] struct HltbScanQuery  { appid: String }
+#[derive(Deserialize)] struct TagScanQuery   { appids: String }
 #[derive(Deserialize)] struct SimilarLibGame  { appid: String, name: String }
 #[derive(Deserialize)] struct SimilarRequest  {
     query: String,
@@ -558,29 +573,30 @@ async fn get_games(State(cache): State<Cache>, Query(params): Query<GamesQuery>)
     if let Some(cached) = cache.get_library(&params.steamid) {
         return Json(cached).into_response();
     }
+    match fetch_library(&cache, &params.steamid).await {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+// Fetches the owned-games list from Steam (always fresh) and caches it.
+async fn fetch_library(cache: &Cache, steamid: &str) -> Result<Value, String> {
+    let key = steam_key();
+    if key.is_empty() { return Err("STEAM_API_KEY not configured".into()); }
     let mut q = HashMap::new();
     q.insert("key",                       key.as_str());
-    q.insert("steamid",                   &params.steamid);
+    q.insert("steamid",                   steamid);
     q.insert("include_appinfo",           "1");
     q.insert("include_played_free_games", "1");
     q.insert("format",                    "json");
-
-    let client = reqwest::Client::new();
-    match client.get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/")
-        .query(&q).send().await
-    {
-        Ok(r) => {
-            let status = r.status();
-            match r.json::<Value>().await {
-                Ok(body) => {
-                    if status.is_success() { cache.set_library(&params.steamid, &body); }
-                    (StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK), Json(body)).into_response()
-                }
-                Err(_) => (StatusCode::BAD_GATEWAY, Json(ErrorResponse { error: "Bad Steam response".into() })).into_response(),
-            }
-        }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(ErrorResponse { error: format!("Steam request failed: {}", e) })).into_response(),
-    }
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap_or_default();
+    let r = client.get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/")
+        .query(&q).send().await.map_err(|e| format!("Steam request failed: {}", e.without_url()))?;
+    let status = r.status();
+    let body: Value = r.json().await.map_err(|_| "Bad Steam response".to_string())?;
+    if !status.is_success() { return Err(format!("Steam library HTTP {}", status)); }
+    cache.set_library(steamid, &body);
+    Ok(body)
 }
 
 async fn fetch_steam_appdetails(client: &reqwest::Client, appid: u64) -> Value {
@@ -1072,6 +1088,7 @@ async fn clear_cache(State(cache): State<Cache>, Query(params): Query<ClearCache
             "summary"  => { let _ = conn.execute("DELETE FROM summary_cache", []); }
             "playtime" => { let _ = conn.execute("DELETE FROM playtime_cache", []); }
             "hltb"     => { let _ = conn.execute("DELETE FROM hltb_cache", []); }
+            "tags"     => { let _ = conn.execute("DELETE FROM game_tags", []); let _ = conn.execute("DELETE FROM tag_names", []); }
             "all"      => {
                 let _ = conn.execute("DELETE FROM rawg_cache", []);
                 let _ = conn.execute("DELETE FROM reviews_cache", []);
@@ -1197,6 +1214,297 @@ async fn get_hltb_data(State(cache): State<Cache>, Query(params): Query<ReviewsQ
     }
 }
 
+// ── Steam user tags (Boomer Shooter, Roguelike, Cozy…) ─────────────────────
+// Per-game tag IDs come from the official IStoreBrowseService/GetItems endpoint
+// (batched, no key needed); tag names come from IStoreService/GetTagList.
+const TAG_TTL: u64 = 30 * 86400;      // a game's tags change slowly
+const TAG_NAMES_TTL: u64 = 7 * 86400; // the master tag list changes rarely
+
+async fn refresh_tag_names_if_stale(cache: &Cache, client: &reqwest::Client) {
+    let stale = {
+        match cache.conn.lock() {
+            Ok(conn) => {
+                let newest: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(cached_at), 0) FROM tag_names", [], |r| r.get(0)
+                ).unwrap_or(0);
+                Cache::now().saturating_sub(newest as u64) > TAG_NAMES_TTL
+            }
+            Err(_) => false,
+        }
+    };
+    if !stale { return; }
+    let url = "https://api.steampowered.com/IStoreService/GetTagList/v1/?language=english";
+    let body: Value = match client.get(url).send().await {
+        Ok(r) => r.json().await.unwrap_or(Value::Null),
+        Err(e) => { println!("GetTagList failed: {}", e); return; }
+    };
+    let tags = match body["response"]["tags"].as_array() { Some(t) => t.clone(), None => return };
+    if let Ok(conn) = cache.conn.lock() {
+        let now = Cache::now() as i64;
+        for t in tags {
+            if let (Some(id), Some(name)) = (t["tagid"].as_i64(), t["name"].as_str()) {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO tag_names (tagid, name, cached_at) VALUES (?1, ?2, ?3)",
+                    params![id, name.trim(), now],
+                );
+            }
+        }
+    }
+}
+
+// Which of these appids have no tags yet (or tags older than TAG_TTL)?
+fn tags_needed(cache: &Cache, ids: &[u64]) -> Vec<u64> {
+    let conn = match cache.conn.lock() { Ok(c) => c, Err(_) => return vec![] };
+    let now = Cache::now();
+    ids.iter().copied().filter(|id| {
+        let at: Option<i64> = conn.query_row(
+            "SELECT cached_at FROM game_tags WHERE appid = ?1", params![id.to_string()], |r| r.get(0)
+        ).ok();
+        match at { Some(t) => now.saturating_sub(t as u64) > TAG_TTL, None => true }
+    }).collect()
+}
+
+// Fetches and stores tags for up to 50 appids in one GetItems call. Returns how many were stored.
+async fn fetch_tags_for(cache: &Cache, client: &reqwest::Client, ids: &[u64]) -> Result<usize, String> {
+    if ids.is_empty() { return Ok(0); }
+    refresh_tag_names_if_stale(cache, client).await;
+    let input = json!({
+        "ids": ids.iter().map(|id| json!({ "appid": id })).collect::<Vec<_>>(),
+        "context": { "language": "english", "country_code": "US" },
+        "data_request": { "include_tag_count": 20 }
+    });
+    let url = format!(
+        "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={}",
+        urlencoding::encode(&input.to_string())
+    );
+    let r = client.get(&url).send().await.map_err(|e| format!("Steam request failed: {}", e))?;
+    if !r.status().is_success() { return Err(format!("Steam HTTP {}", r.status())); }
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    let items = body["response"]["store_items"].as_array().cloned().unwrap_or_default();
+    let mut stored = 0;
+    if let Ok(conn) = cache.conn.lock() {
+        let now = Cache::now() as i64;
+        for it in &items {
+            let Some(appid) = it["appid"].as_u64().or_else(|| it["id"].as_u64()) else { continue };
+            // Delisted / unknown items still get an (empty) row so we don't re-ask for 30 days
+            let tagids: Vec<i64> = if it["success"].as_u64() == Some(1) {
+                it["tagids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default()
+            } else { vec![] };
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO game_tags (appid, tagids, cached_at) VALUES (?1, ?2, ?3)",
+                params![appid.to_string(), json!(tagids).to_string(), now],
+            );
+            stored += 1;
+        }
+    }
+    Ok(stored)
+}
+
+// GET /api/tags/scan?appids=1,2,3 (up to 50) — fetches tags for any that aren't cached.
+async fn tags_scan(State(cache): State<Cache>, Query(params): Query<TagScanQuery>) -> Response {
+    let ids: Vec<u64> = params.appids.split(',')
+        .filter_map(|x| x.trim().parse::<u64>().ok())
+        .take(50)
+        .collect();
+    if ids.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: "No appids".into() })).into_response();
+    }
+    let needed = tags_needed(&cache, &ids);
+    let client = reqwest::Client::builder().user_agent("SteamBacklogBrowser/1.0")
+        .timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
+    match fetch_tags_for(&cache, &client, &needed).await {
+        Ok(n) => Json(json!({ "fetched": n, "skipped": ids.len() - needed.len() })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+// ── Library sync: weekly in the background, on demand, or via --sync ──────
+// Refreshes the owned-games list, then fills in tags and HLTB playtimes for any
+// games that don't have them yet. Games already known are never re-checked.
+struct SyncState { running: bool, phase: String, done: usize, total: usize }
+static SYNC: Mutex<SyncState> = Mutex::new(SyncState { running: false, phase: String::new(), done: 0, total: 0 });
+
+fn sync_interval_days() -> u64 {
+    env::var("SYNC_INTERVAL_DAYS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(7)
+}
+
+fn sync_set(phase: &str, done: usize, total: usize) {
+    if let Ok(mut s) = SYNC.lock() {
+        if s.phase != phase { println!("Sync: {}", phase); }
+        else if total > 0 && done > 0 && done % 50 == 0 { println!("Sync: {} {}/{}", phase, done, total); }
+        s.phase = phase.to_string(); s.done = done; s.total = total;
+    }
+}
+
+fn meta_get(cache: &Cache, key: &str) -> Option<String> {
+    let conn = cache.conn.lock().ok()?;
+    conn.query_row("SELECT value FROM app_meta WHERE key = ?1", params![key], |r| r.get(0)).ok()
+}
+
+fn meta_set(cache: &Cache, key: &str, value: &str) {
+    if let Ok(conn) = cache.conn.lock() {
+        let _ = conn.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)", params![key, value]);
+    }
+}
+
+// STEAM_ID from config, or else the last Steam ID the app loaded a library for.
+fn sync_steam_id(cache: &Cache) -> Option<String> {
+    let id = steam_id();
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) { return Some(id); }
+    let conn = cache.conn.lock().ok()?;
+    conn.query_row("SELECT steam_id FROM library_cache ORDER BY cached_at DESC LIMIT 1", [], |r| r.get(0)).ok()
+}
+
+fn library_appids(body: &Value) -> Vec<u64> {
+    body["response"]["games"].as_array()
+        .map(|a| a.iter().filter_map(|g| g["appid"].as_u64()).collect())
+        .unwrap_or_default()
+}
+
+// The previously stored library for this account, ignoring its cache TTL.
+fn previous_library_appids(cache: &Cache, steamid: &str) -> Option<std::collections::HashSet<u64>> {
+    let data: String = {
+        let conn = cache.conn.lock().ok()?;
+        conn.query_row("SELECT data FROM library_cache WHERE steam_id = ?1", params![steamid], |r| r.get(0)).ok()?
+    };
+    let v: Value = serde_json::from_str(&data).ok()?;
+    Some(library_appids(&v).into_iter().collect())
+}
+
+async fn run_sync(cache: Cache, reason: &str) -> Result<Value, String> {
+    {
+        let mut s = SYNC.lock().map_err(|_| "Sync state unavailable".to_string())?;
+        if s.running { return Err("A sync is already running".into()); }
+        s.running = true; s.phase = String::new(); s.done = 0; s.total = 0;
+    }
+    println!("Sync started ({})", reason);
+    let started = Cache::now();
+    let result = run_sync_inner(&cache).await;
+    let mut summary = match &result { Ok(v) => v.clone(), Err(e) => json!({ "error": e }) };
+    summary["reason"] = json!(reason);
+    summary["finished_at"] = json!(Cache::now());
+    summary["seconds"] = json!(Cache::now().saturating_sub(started));
+    meta_set(&cache, "last_sync_result", &summary.to_string());
+    if result.is_ok() { meta_set(&cache, "last_sync", &Cache::now().to_string()); }
+    if let Ok(mut s) = SYNC.lock() { s.running = false; s.phase = String::new(); s.done = 0; s.total = 0; }
+    println!("Sync finished: {}", summary);
+    result.map(|_| summary)
+}
+
+async fn run_sync_inner(cache: &Cache) -> Result<Value, String> {
+    let steamid = sync_steam_id(cache)
+        .ok_or("No Steam ID yet: set STEAM_ID in config.toml, or open the app once")?;
+    let previous = previous_library_appids(cache, &steamid);
+
+    // 1. Library
+    sync_set("Refreshing library", 0, 0);
+    let body = fetch_library(cache, &steamid).await?;
+    let appids = library_appids(&body);
+    if appids.is_empty() { return Err("Steam returned no games (is the profile's game list public?)".into()); }
+    let new_games = previous.as_ref().map(|p| appids.iter().filter(|a| !p.contains(a)).count());
+
+    // 2. Tags (50 games per request)
+    let client = reqwest::Client::builder().user_agent("SteamBacklogBrowser/1.0")
+        .timeout(std::time::Duration::from_secs(20)).build().unwrap_or_default();
+    let need_tags = tags_needed(cache, &appids);
+    let mut tags_fetched = 0;
+    for (i, chunk) in need_tags.chunks(50).enumerate() {
+        sync_set("Downloading tags", i * 50, need_tags.len());
+        match fetch_tags_for(cache, &client, chunk).await {
+            Ok(n) => tags_fetched += n,
+            Err(e) => println!("Sync: tag batch failed: {}", e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    // 3. Playtimes (only games with nothing known yet)
+    let (mut found, mut nodata, mut errors) = (0usize, 0usize, 0usize);
+    let mut note = Value::Null;
+    if !hltb_url().is_empty() {
+        let hltb_client = reqwest::Client::builder().user_agent("SteamBacklogBrowser/1.0")
+            .timeout(std::time::Duration::from_secs(45)).build().unwrap_or_default();
+        let need: Vec<String> = appids.iter().map(|a| a.to_string()).filter(|a| !cache.hltb_is_known(a)).collect();
+        let mut consecutive_errors = 0;
+        for (i, appid) in need.iter().enumerate() {
+            sync_set("Fetching playtimes", i, need.len());
+            match hltb_scan_appid(cache, &hltb_client, appid).await {
+                "cached" => { found += 1; consecutive_errors = 0; }
+                "nodata" => { nodata += 1; consecutive_errors = 0; }
+                "skipped" => {}
+                _ => { errors += 1; consecutive_errors += 1; }
+            }
+            if consecutive_errors >= 5 {
+                note = json!("Stopped playtimes early: the HLTB service isn't responding");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+
+    Ok(json!({
+        "library_count":    appids.len(),
+        "new_games":        new_games,
+        "tags_fetched":     tags_fetched,
+        "playtimes_found":  found,
+        "playtimes_nodata": nodata,
+        "playtime_errors":  errors,
+        "note":             note,
+    }))
+}
+
+// GET /api/sync/status
+async fn sync_status(State(cache): State<Cache>) -> Response {
+    let (running, phase, done, total) = match SYNC.lock() {
+        Ok(s) => (s.running, s.phase.clone(), s.done, s.total),
+        Err(_) => (false, String::new(), 0, 0),
+    };
+    let last_sync = meta_get(&cache, "last_sync").and_then(|v| v.parse::<u64>().ok());
+    let last_result = meta_get(&cache, "last_sync_result")
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or(Value::Null);
+    let interval = sync_interval_days();
+    let next_sync = if interval > 0 { last_sync.map(|t| t + interval * 86400) } else { None };
+    Json(json!({
+        "running": running, "phase": phase, "done": done, "total": total,
+        "last_sync": last_sync, "last_result": last_result,
+        "interval_days": interval, "next_sync": next_sync,
+    })).into_response()
+}
+
+// POST /api/sync/run — starts a sync in the background
+async fn sync_run(State(cache): State<Cache>) -> Response {
+    let already = SYNC.lock().map(|s| s.running).unwrap_or(false);
+    if !already {
+        tokio::spawn(async move { let _ = run_sync(cache, "manual").await; });
+    }
+    Json(json!({ "started": !already })).into_response()
+}
+
+// GET /api/tags/all — { names: {tagid: name}, games: {appid: [tagid…]} }
+// Only names for tags that actually appear in the cached games are returned.
+async fn tags_all(State(cache): State<Cache>) -> Response {
+    let conn = match cache.conn.lock() { Ok(c) => c, Err(_) => return Json(json!({ "names": {}, "games": {} })).into_response() };
+    let mut games = serde_json::Map::new();
+    let mut used: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT appid, tagids FROM game_tags") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (appid, tags) in rows.flatten() {
+                let v: Value = serde_json::from_str(&tags).unwrap_or(json!([]));
+                if let Some(arr) = v.as_array() { for t in arr { if let Some(id) = t.as_i64() { used.insert(id); } } }
+                games.insert(appid, v);
+            }
+        }
+    }
+    let mut names = serde_json::Map::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT tagid, name FROM tag_names") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (id, name) in rows.flatten() {
+                if used.contains(&id) { names.insert(id.to_string(), json!(name)); }
+            }
+        }
+    }
+    Json(json!({ "names": names, "games": games })).into_response()
+}
+
 // Return all cached HLTB playtimes keyed by appid, for client-side filtering.
 async fn get_all_hltb(State(cache): State<Cache>) -> Response {
     if let Ok(conn) = cache.conn.lock() {
@@ -1225,44 +1533,37 @@ async fn get_all_hltb(State(cache): State<Cache>) -> Response {
 // Scan a single game's HLTB data (called in a loop by the frontend for progress).
 // Skips games already known (cached or recently marked no-data).
 async fn hltb_scan_one(State(cache): State<Cache>, Query(params): Query<HltbScanQuery>) -> Response {
+    let client = reqwest::Client::builder().user_agent("SteamBacklogBrowser/1.0")
+        .timeout(std::time::Duration::from_secs(45)).build().unwrap_or_default();
+    let status = hltb_scan_appid(&cache, &client, &params.appid).await;
+    Json(json!({ "status": status })).into_response()
+}
+
+// Looks up one game on the HLTB binary unless we already know it (cached, or
+// marked no-data within 30 days). Returns "disabled" | "skipped" | "cached" | "nodata" | "error".
+async fn hltb_scan_appid(cache: &Cache, client: &reqwest::Client, appid: &str) -> &'static str {
     let base = hltb_url();
-    if base.is_empty() {
-        return Json(json!({ "status": "disabled" })).into_response();
-    }
-    if cache.hltb_is_known(&params.appid) {
-        return Json(json!({ "status": "skipped" })).into_response();
-    }
-    let client = reqwest::Client::builder()
-        .user_agent("SteamBacklogBrowser/1.0")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_default();
-    let url = format!("{}/game?steam_id={}", base.trim_end_matches('/'), params.appid);
-    match client.get(&url).send().await {
-        Ok(r) if r.status().is_success() => {
-            match r.json::<Value>().await {
-                Ok(data) => {
-                    let has = data["main_story"].is_number() || data["main_extra"].is_number() || data["completionist"].is_number();
-                    if has {
-                        let response = json!({
-                            "available":      true,
-                            "main":           data["main_story"],
-                            "extras":         data["main_extra"],
-                            "completionist":  data["completionist"],
-                            "source":         data["source"],
-                            "title":          data["title"],
-                        });
-                        cache.set_hltb(&params.appid, &response);
-                        Json(json!({ "status": "cached", "main": data["main_story"] })).into_response()
-                    } else {
-                        cache.mark_hltb_nodata(&params.appid);
-                        Json(json!({ "status": "nodata" })).into_response()
-                    }
-                }
-                Err(_) => Json(json!({ "status": "error" })).into_response(),
-            }
-        }
-        _ => Json(json!({ "status": "error" })).into_response(),
+    if base.is_empty() { return "disabled"; }
+    if cache.hltb_is_known(appid) { return "skipped"; }
+    let url = format!("{}/game?steam_id={}", base.trim_end_matches('/'), appid);
+    let data: Value = match client.get(&url).send().await {
+        Ok(r) if r.status().is_success() => match r.json().await { Ok(v) => v, Err(_) => return "error" },
+        _ => return "error",
+    };
+    let has = data["main_story"].is_number() || data["main_extra"].is_number() || data["completionist"].is_number();
+    if has {
+        cache.set_hltb(appid, &json!({
+            "available":      true,
+            "main":           data["main_story"],
+            "extras":         data["main_extra"],
+            "completionist":  data["completionist"],
+            "source":         data["source"],
+            "title":          data["title"],
+        }));
+        "cached"
+    } else {
+        cache.mark_hltb_nodata(appid);
+        "nodata"
     }
 }
 
@@ -1659,6 +1960,16 @@ async fn get_config() -> Json<serde_json::Value> {
 async fn main() {
     load_config();
 
+    // `steam-backlog --sync` runs one library sync and exits (for cron or by hand)
+    if env::args().any(|a| a == "--sync") {
+        let cache = Cache::new(cache_ttl(), library_cache_ttl(), cache_images());
+        match run_sync(cache, "command line").await {
+            Ok(summary) => println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default()),
+            Err(e) => { eprintln!("Sync failed: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+
     let cors  = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
     let cache = Cache::new(cache_ttl(), library_cache_ttl(), cache_images());
     cache.purge_stale_images();
@@ -1682,11 +1993,30 @@ async fn main() {
         .route("/api/hltb",                get(get_hltb_data))
         .route("/api/hltb/scan",           get(hltb_scan_one))
         .route("/api/hltb/all",            get(get_all_hltb))
+        .route("/api/tags/scan",           get(tags_scan))
+        .route("/api/tags/all",            get(tags_all))
+        .route("/api/sync/status",         get(sync_status))
+        .route("/api/sync/run",            post(sync_run))
         .route("/api/game_image",          get(get_game_image_handler))
         .route("/api/config",              get(get_config))
         .route("/img_cache/:filename",     get(serve_image))
-        .with_state(cache)
+        .with_state(cache.clone())
         .layer(cors);
+
+    // Background sync: checks hourly, runs when the last good sync is older than SYNC_INTERVAL_DAYS
+    if sync_interval_days() > 0 {
+        let c = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            loop {
+                let last = meta_get(&c, "last_sync").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                if Cache::now().saturating_sub(last) >= sync_interval_days() * 86400 {
+                    let _ = run_sync(c.clone(), "scheduled").await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+    }
 
     let addr = format!("0.0.0.0:{}", port());
     println!("steam-backlog listening on http://localhost:{}", port());
@@ -1698,6 +2028,8 @@ async fn main() {
     println!("  CACHE_TTL:     {} days", cache_ttl() / 86400);
     println!("  LIBRARY_CACHE: {} hours", library_cache_ttl() / 3600);
     println!("  CACHE_IMAGES:  {}", cache_images());
+    let si = sync_interval_days();
+    println!("  AUTO_SYNC:     {}", if si == 0 { "off".to_string() } else { format!("every {} days", si) });
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
